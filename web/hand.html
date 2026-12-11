@@ -25,6 +25,8 @@ const hud = document.getElementById('hud'), gest = document.getElementById('gest
 const send = o => window.chrome.webview.postMessage(o);
 window.chrome.webview.addEventListener('message', e => hud.textContent = e.data);
 
+// Runs at the very end of the script, after all the gesture code below is defined.
+async function start() {
 try {
   const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
   window.hl = await HandLandmarker.createFromOptions(fs, {
@@ -35,12 +37,36 @@ try {
     runningMode: "VIDEO",
     numHands: 1
   });
-  v.srcObject = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480}});
+  gest.textContent = "Hand model ready";
+  v.srcObject = await openCamera();
   await v.play();
   hud.textContent = "Show your hand ✋";
   loop();
 } catch (err) {
   hud.textContent = "Error: " + err.message;
+}
+}
+
+// Try the camera a few times; with and without a size request (some webcams reject 640x480).
+async function openCamera() {
+  const tries = [{video: {width: {ideal: 640}, height: {ideal: 480}}}, {video: true}];
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    for (const c of tries) {
+      try {
+        hud.textContent = `Starting camera… (try ${attempt})`;
+        return await navigator.mediaDevices.getUserMedia(c);
+      } catch (e) { lastErr = e; }
+    }
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  if (lastErr && (lastErr.name === "NotReadableError" || /timeout/i.test(lastErr.message)))
+    throw new Error("Camera is busy. Close Teams / Zoom / Camera app / browser tabs using it, then restart.");
+  if (lastErr && lastErr.name === "NotAllowedError")
+    throw new Error("Camera blocked. Windows Settings → Privacy & security → Camera → allow desktop apps.");
+  if (lastErr && lastErr.name === "NotFoundError")
+    throw new Error("No camera found.");
+  throw lastErr;
 }
 
 // ---------- gesture detection ----------
@@ -133,6 +159,8 @@ function loop() {
   }
   requestAnimationFrame(loop);
 }
+
+start();
 </script>
 </body>
 </html>
