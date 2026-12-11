@@ -1,0 +1,138 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Hand Control</title>
+<style>
+  body{margin:0;background:#111;color:#fff;font-family:Segoe UI,sans-serif;overflow:hidden}
+  video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  .tag{position:absolute;left:10px;background:#000a;padding:6px 12px;border-radius:8px;font-size:20px}
+  #hud{bottom:10px}
+  #gest{top:10px;font-size:14px;opacity:.85}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="gest" class="tag">Loading hand model…</div>
+<div id="hud" class="tag">Starting camera…</div>
+
+<script type="module">
+import {FilesetResolver, HandLandmarker} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const v = document.getElementById('v'), c = document.getElementById('c'), ctx = c.getContext('2d');
+const hud = document.getElementById('hud'), gest = document.getElementById('gest');
+const send = o => window.chrome.webview.postMessage(o);
+window.chrome.webview.addEventListener('message', e => hud.textContent = e.data);
+
+try {
+  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  window.hl = await HandLandmarker.createFromOptions(fs, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numHands: 1
+  });
+  v.srcObject = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480}});
+  await v.play();
+  hud.textContent = "Show your hand ✋";
+  loop();
+} catch (err) {
+  hud.textContent = "Error: " + err.message;
+}
+
+// ---------- gesture detection ----------
+// A finger is "straight" when its tip is farther from the wrist than its middle joint.
+const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const ext = (p, tip, joint) => d(p[tip], p[0]) > d(p[joint], p[0]);
+
+function classify(p) {
+  const i = ext(p, 8, 6), m = ext(p, 12, 10), r = ext(p, 16, 14), k = ext(p, 20, 18);
+  if (i && m && r && k) return "palm";
+  if (i && m && !r && !k) return "two";
+  if (i && !m && !r && !k) return "point";
+  if (!i && !m && !r && !k) {
+    const others = [5, 6, 8, 9, 12, 13, 16, 17, 20].map(n => p[n].y);
+    if (p[4].y < Math.min(...others) - 0.06) return "thumbsup";
+    if (p[4].y > Math.max(...others) + 0.06) return "thumbsdown";
+    return "fist";
+  }
+  return "none";
+}
+
+const NAMES = {
+  none: "–", palm: "✋ Open palm (volume)", two: "✌️ Two fingers (brightness)",
+  point: "☝️ Point (flick for next/prev)", fist: "✊ Fist (mute)",
+  thumbsup: "👍 Thumbs up (play/pause)", thumbsdown: "👎 Thumbs down (display off)"
+};
+
+// ---------- actions ----------
+const SENSITIVITY = 1.5;   // lower = slower volume/brightness change
+let cur = "none", cand = "none", cnt = 0, since = 0, fired = false, prevY = null, trail = [];
+
+function act(p, t) {
+  if (!p || cur === "none") return;
+  const x = p[9].x, y = p[9].y, held = t - since;
+
+  if (cur === "palm" || cur === "two") {
+    if (prevY !== null) {
+      const dy = prevY - y;                       // hand moved up => positive
+      if (Math.abs(dy) > 0.004) send({cmd: cur === "palm" ? "vol" : "bright", delta: dy * SENSITIVITY});
+    }
+    prevY = y;
+  }
+  else if (cur === "fist"       && !fired && held > 600)  { send({cmd: "mute"});      fired = true; }
+  else if (cur === "thumbsup"   && !fired && held > 1000) { send({cmd: "playpause"}); fired = true; }
+  else if (cur === "thumbsdown" && !fired && held > 1500) { send({cmd: "screenoff"}); fired = true; }
+  else if (cur === "point") {
+    trail.push({x, t});
+    trail = trail.filter(s => t - s.t < 300);
+    const dx = x - trail[0].x;                    // camera image is mirrored: dx < 0 = your right
+    if (!fired && Math.abs(dx) > 0.25) {
+      send({cmd: dx < 0 ? "next" : "prev"});
+      fired = true;
+      setTimeout(() => { fired = false; trail = []; }, 800);
+    }
+  }
+}
+
+// ---------- drawing + main loop ----------
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+function draw(p) {
+  ctx.strokeStyle = "#3f6"; ctx.lineWidth = 3;
+  for (const [a, b] of LINKS) {
+    ctx.beginPath();
+    ctx.moveTo(p[a].x * c.width, p[a].y * c.height);
+    ctx.lineTo(p[b].x * c.width, p[b].y * c.height);
+    ctx.stroke();
+  }
+}
+
+let lastTime = -1;
+function loop() {
+  if (v.currentTime !== lastTime) {
+    lastTime = v.currentTime;
+    const t = performance.now();
+    const r = window.hl.detectForVideo(v, t);
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    ctx.clearRect(0, 0, c.width, c.height);
+
+    let g = "none", p = null;
+    if (r.landmarks.length) { p = r.landmarks[0]; g = classify(p); draw(p); }
+
+    // only switch gesture after it is steady for 4 frames (stops flicker)
+    if (g === cand) cnt++; else { cand = g; cnt = 1; }
+    if (cnt >= 4 && cur !== cand) { cur = cand; since = t; fired = false; prevY = null; trail = []; }
+
+    gest.textContent = "Gesture: " + NAMES[cur];
+    act(p, t);
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
