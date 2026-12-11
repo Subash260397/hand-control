@@ -23,6 +23,7 @@ import {FilesetResolver, HandLandmarker} from "https://cdn.jsdelivr.net/npm/@med
 const v = document.getElementById('v'), c = document.getElementById('c'), ctx = c.getContext('2d');
 const hud = document.getElementById('hud'), gest = document.getElementById('gest');
 const send = o => window.chrome.webview.postMessage(o);
+const log = text => send({cmd: "log", text});
 window.chrome.webview.addEventListener('message', e => hud.textContent = e.data);
 
 // Runs at the very end of the script, after all the gesture code below is defined.
@@ -38,12 +39,14 @@ try {
     numHands: 1
   });
   gest.textContent = "Hand model ready";
+  log("hand model loaded");
   v.srcObject = await openCamera();
   await v.play();
   hud.textContent = "Show your hand ✋";
   loop();
 } catch (err) {
   hud.textContent = "Error: " + err.message;
+  log("ERROR: " + err.message);
 }
 }
 
@@ -55,8 +58,11 @@ async function openCamera() {
     for (const c of tries) {
       try {
         hud.textContent = `Starting camera… (try ${attempt})`;
-        return await navigator.mediaDevices.getUserMedia(c);
-      } catch (e) { lastErr = e; }
+        const stream = await navigator.mediaDevices.getUserMedia(c);
+        const st = stream.getVideoTracks()[0].getSettings();
+        log(`camera OK on try ${attempt}: ${st.width}x${st.height} ${st.frameRate}fps`);
+        return stream;
+      } catch (e) { lastErr = e; log(`camera try ${attempt} failed: ${e.name}: ${e.message}`); }
     }
     await new Promise(r => setTimeout(r, 1500));
   }
@@ -148,6 +154,7 @@ function loop() {
     ctx.clearRect(0, 0, c.width, c.height);
 
     let g = "none", p = null;
+    if (!window.firstFrame) { window.firstFrame = true; log("first video frame processed"); }
     if (r.landmarks.length) { p = r.landmarks[0]; g = classify(p); draw(p); }
 
     // only switch gesture after it is steady for 4 frames (stops flicker)

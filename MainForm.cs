@@ -40,7 +40,12 @@ public class MainForm : Form
 
     async Task InitAsync()
     {
-        await web.EnsureCoreWebView2Async();
+        // Optional extra browser flags for troubleshooting, e.g. HANDCONTROL_ARGS=--force-directshow
+        string args = Environment.GetEnvironmentVariable("HANDCONTROL_ARGS") ?? "";
+        Log("Browser args: " + args);
+        var env = await CoreWebView2Environment.CreateAsync(null, null,
+            new CoreWebView2EnvironmentOptions(args));
+        await web.EnsureCoreWebView2Async(env);
         var core = web.CoreWebView2;
 
         // allow the page to use the webcam without asking
@@ -69,6 +74,9 @@ public class MainForm : Form
 
         switch (cmd)
         {
+            case "log":
+                Log(root.GetProperty("text").GetString());
+                break;
             case "vol":
                 vol.MasterVolumeLevelScalar = (float)Math.Clamp(vol.MasterVolumeLevelScalar + delta, 0, 1);
                 Status($"🔊 Volume {vol.MasterVolumeLevelScalar * 100:0}%");
@@ -89,6 +97,14 @@ public class MainForm : Form
                 PostMessage((IntPtr)0xFFFF, 0x0112, (IntPtr)0xF170, (IntPtr)2);
                 break;
         }
+    }
+
+    static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "handcontrol.log");
+
+    static void Log(string text)
+    {
+        try { File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss} {text}{Environment.NewLine}"); }
+        catch { }
     }
 
     void Status(string text) => web.CoreWebView2?.PostWebMessageAsString(text);
