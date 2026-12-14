@@ -84,6 +84,7 @@ function classify(p) {
   const i = ext(p, 8, 6), m = ext(p, 12, 10), r = ext(p, 16, 14), k = ext(p, 20, 18);
   if (i && m && r && k) return "palm";
   if (i && m && !r && !k) return "two";
+  if (i && !m && !r && k) return "rock";      // 🤟 index + pinky: switch mode
   if (i && !m && !r && !k) return "point";
   if (!i && !m && !r && !k) {
     const others = [5, 6, 8, 9, 12, 13, 16, 17, 20].map(n => p[n].y);
@@ -94,40 +95,124 @@ function classify(p) {
   return "none";
 }
 
+// ---------- modes ----------
+// 🤟 held for 1 s switches: MEDIA → VIEW → WINDOW → MEDIA
+const MODES = ["media", "view", "window"];
+const MODE_LABEL = {media: "🔊 MEDIA", view: "🔍 VIEW", window: "🪟 WINDOW"};
 const NAMES = {
-  none: "–", palm: "✋ Open palm (volume)", two: "✌️ Two fingers (brightness)",
-  point: "☝️ Point (flick for next/prev)", fist: "✊ Fist (mute)",
-  thumbsup: "👍 Thumbs up (play/pause)", thumbsdown: "👎 Thumbs down (display off)"
+  media:  {palm: "✋ Move up/down: volume", two: "✌️ Move up/down: brightness",
+           point: "☝️ Flick left/right: prev/next", fist: "✊ Hold: mute",
+           thumbsup: "👍 Hold: play/pause", thumbsdown: "👎 Hold: display off"},
+  view:   {fist: "✊ Move: pan (grab & drag)", point: "☝️ Open/close thumb: zoom",
+           two: "✌️ Move up/down: scroll", thumbsup: "👍 Hold: zoom extents / reset"},
+  window: {palm: "✋ Flick: snap ←→, maximise ↑, minimise ↓", point: "☝️ Flick left/right: switch app",
+           fist: "✊ Hold: show desktop", two: "✌️ Hold: task view"}
 };
 
-// ---------- actions ----------
-const SENSITIVITY = 1.5;   // lower = slower volume/brightness change
-let cur = "none", cand = "none", cnt = 0, since = 0, fired = false, prevY = null, trail = [];
+// ---------- tuning ----------
+const SENSITIVITY = 1.5;   // volume / brightness speed
+const PAN_GAIN    = 1.5;   // pan speed (1 = hand across the frame moves one screen)
+const ZOOM_STEP   = 0.12;  // thumb opening needed per zoom step (lower = faster zoom)
+const SCROLL_STEP = 0.03;  // hand movement per scroll step (lower = faster scroll)
+
+let mode = "media";
+let cur = "none", cand = "none", cnt = 0, since = 0, fired = false;
+let prevX = null, prevY = null, trail = [], flickCool = 0;
+let panning = false, zoomRef = null, scrollAcc = 0;
+
+// fast hand movement → "left" | "right" | "up" | "down" (directions as the user sees them)
+function flick(x, y, t) {
+  trail.push({x, y, t});
+  trail = trail.filter(s => t - s.t < 300);
+  if (t < flickCool || trail.length < 2) return null;
+  const dx = x - trail[0].x, dy = y - trail[0].y;
+  let dir = null;
+  if (Math.abs(dx) > 0.25 && Math.abs(dx) > Math.abs(dy) * 1.5) dir = dx < 0 ? "right" : "left";  // image is mirrored
+  else if (Math.abs(dy) > 0.20 && Math.abs(dy) > Math.abs(dx) * 1.5) dir = dy < 0 ? "up" : "down";
+  if (dir) { flickCool = t + 800; trail = []; }
+  return dir;
+}
+
+// called whenever the steady gesture changes
+function onGestureChange() {
+  if (panning) { send({cmd: "panEnd"}); panning = false; }
+  fired = false; prevX = null; prevY = null; trail = []; zoomRef = null; scrollAcc = 0;
+}
 
 function act(p, t) {
   if (!p || cur === "none") return;
   const x = p[9].x, y = p[9].y, held = t - since;
+  const once = ms => (!fired && held > ms) ? (fired = true) : false;   // fire once after holding ms
 
+  if (cur === "rock") {
+    if (once(1000)) { mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length]; send({cmd: "mode", mode}); }
+  }
+  else if (mode === "media")  media(p, x, y, t, once);
+  else if (mode === "view")   view(p, x, y, t, once);
+  else                        windows(p, x, y, t, once);
+
+  prevX = x; prevY = y;
+}
+
+function media(p, x, y, t, once) {
   if (cur === "palm" || cur === "two") {
     if (prevY !== null) {
-      const dy = prevY - y;                       // hand moved up => positive
+      const dy = prevY - y;                                  // hand moved up => positive
       if (Math.abs(dy) > 0.004) send({cmd: cur === "palm" ? "vol" : "bright", delta: dy * SENSITIVITY});
     }
-    prevY = y;
   }
-  else if (cur === "fist"       && !fired && held > 600)  { send({cmd: "mute"});      fired = true; }
-  else if (cur === "thumbsup"   && !fired && held > 1000) { send({cmd: "playpause"}); fired = true; }
-  else if (cur === "thumbsdown" && !fired && held > 1500) { send({cmd: "screenoff"}); fired = true; }
+  else if (cur === "fist")       { if (once(600))  send({cmd: "mute"}); }
+  else if (cur === "thumbsup")   { if (once(1000)) send({cmd: "playpause"}); }
+  else if (cur === "thumbsdown") { if (once(1500)) send({cmd: "screenoff"}); }
   else if (cur === "point") {
-    trail.push({x, t});
-    trail = trail.filter(s => t - s.t < 300);
-    const dx = x - trail[0].x;                    // camera image is mirrored: dx < 0 = your right
-    if (!fired && Math.abs(dx) > 0.25) {
-      send({cmd: dx < 0 ? "next" : "prev"});
-      fired = true;
-      setTimeout(() => { fired = false; trail = []; }, 800);
+    const f = flick(x, y, t);
+    if (f === "right") send({cmd: "next"});
+    else if (f === "left") send({cmd: "prev"});
+  }
+}
+
+function view(p, x, y, t, once) {
+  if (cur === "fist") {                                      // grab and drag
+    if (!panning) { send({cmd: "panStart"}); panning = true; }
+    else if (prevX !== null) {
+      const dx = -(x - prevX) * PAN_GAIN, dy = (y - prevY) * PAN_GAIN;   // fractions of the screen
+      if (Math.abs(dx) + Math.abs(dy) > 0.002) send({cmd: "panMove", dx, dy});
     }
   }
+  else if (cur === "point") {                                // thumb-to-index gap, scaled by hand size
+    const ratio = d(p[4], p[8]) / d(p[0], p[9]);
+    if (zoomRef === null) zoomRef = ratio;
+    const steps = Math.trunc((ratio - zoomRef) / ZOOM_STEP);
+    if (steps !== 0) { send({cmd: "zoom", steps}); zoomRef += steps * ZOOM_STEP; }
+  }
+  else if (cur === "two") {
+    if (prevY !== null) {
+      scrollAcc += prevY - y;
+      const steps = Math.trunc(scrollAcc / SCROLL_STEP);
+      if (steps !== 0) { send({cmd: "scroll", steps}); scrollAcc -= steps * SCROLL_STEP; }
+    }
+  }
+  else if (cur === "thumbsup") { if (once(1000)) send({cmd: "zoomext"}); }
+}
+
+function windows(p, x, y, t, once) {
+  if (cur === "palm") {
+    const f = flick(x, y, t);
+    if (f) send({cmd: "win", dir: f});
+  }
+  else if (cur === "point") {
+    const f = flick(x, y, t);
+    if (f === "right") send({cmd: "alttab"});
+    else if (f === "left") send({cmd: "alttabback"});
+  }
+  else if (cur === "fist") { if (once(1000)) send({cmd: "desktop"}); }
+  else if (cur === "two")  { if (once(1000)) send({cmd: "taskview"}); }
+}
+
+function label() {
+  if (cur === "rock") return "🤟 Hold 1 s: next mode";
+  if (cur === "none") return "–";
+  return NAMES[mode][cur] || "(not used in this mode)";
 }
 
 // ---------- drawing + main loop ----------
@@ -159,9 +244,9 @@ function loop() {
 
     // only switch gesture after it is steady for 4 frames (stops flicker)
     if (g === cand) cnt++; else { cand = g; cnt = 1; }
-    if (cnt >= 4 && cur !== cand) { cur = cand; since = t; fired = false; prevY = null; trail = []; }
+    if (cnt >= 4 && cur !== cand) { cur = cand; since = t; onGestureChange(); }
 
-    gest.textContent = "Gesture: " + NAMES[cur];
+    gest.textContent = MODE_LABEL[mode] + "  ·  " + label();
     act(p, t);
   }
   requestAnimationFrame(loop);
