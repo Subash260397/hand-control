@@ -10,7 +10,9 @@ static class Input
                         LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28;
 
     // mouse flags
-    public const uint MOVE = 0x0001, MIDDLEDOWN = 0x0020, MIDDLEUP = 0x0040, WHEEL = 0x0800;
+    public const uint MOVE = 0x0001, LEFTDOWN = 0x0002, LEFTUP = 0x0004, RIGHTDOWN = 0x0008, RIGHTUP = 0x0010,
+                      MIDDLEDOWN = 0x0020, MIDDLEUP = 0x0040, WHEEL = 0x0800,
+                      VIRTUALDESK = 0x4000, ABSOLUTE = 0x8000;
 
     const uint INPUT_MOUSE = 0, INPUT_KEYBOARD = 1;
     const uint KEYEVENTF_EXTENDEDKEY = 0x1, KEYEVENTF_KEYUP = 0x2;
@@ -63,6 +65,15 @@ static class Input
         else
             Send(MouseInput(flags, dx, dy));
     }
+
+    /// <summary>Move the pointer to (x, y), each 0..1 across the whole desktop (all monitors).</summary>
+    public static void MoveTo(double x, double y) =>
+        Send(MouseInput(MOVE | ABSOLUTE | VIRTUALDESK,
+            (int)Math.Round(Math.Clamp(x, 0, 1) * 65535),
+            (int)Math.Round(Math.Clamp(y, 0, 1) * 65535)));
+
+    /// <summary>Press and release a button: Click(LEFTDOWN, LEFTUP) or Click(RIGHTDOWN, RIGHTUP).</summary>
+    public static void Click(uint down, uint up) => Send(MouseInput(down), MouseInput(up));
 
     /// <summary>Scroll wheel; 120 = one notch, positive = up / away from you.</summary>
     public static void Wheel(int amount) => Send(MouseInput(WHEEL, data: amount));

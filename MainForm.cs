@@ -24,9 +24,27 @@ public class MainForm : Form
         {
             var cp = base.CreateParams;
             cp.ExStyle |= 0x08000000;   // WS_EX_NOACTIVATE
+            cp.ExStyle |= 0x00040000;   // WS_EX_APPWINDOW: keep a taskbar button so it can be restored
             return cp;
         }
     }
+
+    // A non-activating window normally only jumps to its new place when the mouse is released.
+    // Move it live while the title bar is dragged.
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_MOVING = 0x0216;
+        if (m.Msg == WM_MOVING)
+        {
+            var rc = Marshal.PtrToStructure<RECT>(m.LParam);
+            SetWindowPos(Handle, IntPtr.Zero, rc.Left, rc.Top, 0, 0, 0x0001 | 0x0004 | 0x0010); // NOSIZE | NOZORDER | NOACTIVATE
+        }
+        base.WndProc(ref m);
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
 
     readonly WebView2 web = new() { Dock = DockStyle.Fill };
     readonly MMDevice speaker = new MMDeviceEnumerator()
@@ -51,7 +69,11 @@ public class MainForm : Form
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 10, wa.Bottom - Height - 10);
         Controls.Add(web);
-        FormClosing += (_, _) => { if (panning) Input.Mouse(Input.MIDDLEUP); };
+        FormClosing += (_, _) =>
+        {
+            if (panning) Input.Mouse(Input.MIDDLEUP);
+            if (leftDown) Input.Mouse(Input.LEFTUP);
+        };
         brightTimer.Tick += (_, _) => ApplyBrightness();
         brightTimer.Start();
         Load += async (_, _) => await InitAsync();
@@ -119,9 +141,44 @@ public class MainForm : Form
             // ---------- mode ----------
             case "mode":
                 string m = root.GetProperty("mode").GetString();
-                Status(m switch { "view" => "🔍 VIEW mode: zoom & pan", "window" => "🪟 WINDOW mode", _ => "🔊 MEDIA mode" });
+                Status(m switch
+                {
+                    "mouse" => "🖱 MOUSE mode", "view" => "🔍 VIEW mode: zoom & pan",
+                    "window" => "🪟 WINDOW mode", _ => "🔊 MEDIA mode"
+                });
                 Log("mode: " + m);
                 break;
+
+            // ---------- MOUSE mode ----------
+            case "cursor":
+                Input.MoveTo(root.GetProperty("x").GetDouble(), root.GetProperty("y").GetDouble());
+                break;
+            case "mdown":
+                Input.Mouse(Input.LEFTDOWN); leftDown = true; lastClick = Cursor.Position;
+                Status("🤏 Click");
+                break;
+            case "mup":
+                if (leftDown) { Input.Mouse(Input.LEFTUP); leftDown = false; }
+                break;
+            case "dblclick":
+                // second click at exactly the first click's spot, so Windows sees a double-click
+                var vs = SystemInformation.VirtualScreen;
+                Input.MoveTo((lastClick.X - vs.Left) / (double)(vs.Width - 1), (lastClick.Y - vs.Top) / (double)(vs.Height - 1));
+                Input.Click(Input.LEFTDOWN, Input.LEFTUP);
+                Status("🤏🤏 Double-click");
+                break;
+            case "rclick":
+                Input.Click(Input.RIGHTDOWN, Input.RIGHTUP);
+                Status("🤏 Right-click");
+                break;
+            case "arrow":
+            {
+                bool next = root.GetProperty("dir").GetString() == "next";
+                Input.Combo(next ? Input.RIGHT : Input.LEFT);
+                Status(next ? "▶ Next image" : "◀ Previous image");
+                Log($"swipe {(next ? "next" : "prev")} -> {ForegroundAppName()}");
+                break;
+            }
 
             // ---------- VIEW mode ----------
             case "panStart":
@@ -160,9 +217,11 @@ public class MainForm : Form
             case "win":
             {
                 string dir = root.GetProperty("dir").GetString();
-                ushort arrow = dir switch { "left" => Input.LEFT, "right" => Input.RIGHT, "up" => Input.UP, _ => Input.DOWN };
-                Input.Combo(Input.WIN, arrow);
-                Status(dir switch { "left" => "◧ Snap left", "right" => "◨ Snap right", "up" => "⬜ Maximise", _ => "▁ Minimise / restore" });
+                if (dir == "down")
+                    ShowWindow(GetForegroundWindow(), 6);   // SW_MINIMIZE (Win + ↓ only restores a maximised window)
+                else
+                    Input.Combo(Input.WIN, dir switch { "left" => Input.LEFT, "right" => Input.RIGHT, _ => Input.UP });
+                Status(dir switch { "left" => "◧ Snap left", "right" => "◨ Snap right", "up" => "⬜ Maximise", _ => "▁ Minimise" });
                 break;
             }
             case "alttab":     Input.Combo(Input.ALT, Input.TAB);              Status("⇥ Next app");     break;
@@ -172,21 +231,25 @@ public class MainForm : Form
         }
     }
 
-    bool panning;
+    bool panning, leftDown;
+    Point lastClick;
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
-    static bool ForegroundIsAutoCad()
+    static string ForegroundAppName()
     {
         try
         {
             GetWindowThreadProcessId(GetForegroundWindow(), out uint pid);
             using var p = System.Diagnostics.Process.GetProcessById((int)pid);
-            return p.ProcessName.StartsWith("acad", StringComparison.OrdinalIgnoreCase);
+            return p.ProcessName;
         }
-        catch { return false; }
+        catch { return "?"; }
     }
+
+    static bool ForegroundIsAutoCad() =>
+        ForegroundAppName().StartsWith("acad", StringComparison.OrdinalIgnoreCase);
 
     static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "handcontrol.log");
 
